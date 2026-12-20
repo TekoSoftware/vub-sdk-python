@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vub-video"
+version = "0.1.0"
+description = "Клиент публичного API Video Unique Booster (категория «Видео»): создать видео и дождаться готовности. Без сторонних пакетов."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+license = { text = "MIT" }
+
+[tool.setuptools]
+packages = ["vub_video"]
+
+[tool.ruff]
+target-version = "py39"
