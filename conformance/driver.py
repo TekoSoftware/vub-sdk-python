@@ -36,7 +36,7 @@ CLIENTS: dict[str, Client] = {}
 def client_of(name: str) -> Client:
     if name not in CLIENTS:
         conf = SPEC["clients"][name]
-        options = {"min_poll_interval": 0.0, **SPEC["options"], "base_url": SPEC["base_url"]}
+        options: dict[str, Any] = {"min_poll_interval": 0.0, **SPEC["options"], "base_url": SPEC["base_url"]}
         CLIENTS[name] = Client(conf.get("key"), conf["project"], **options)
     return CLIENTS[name]
 
@@ -66,7 +66,9 @@ def error_of(failure: VubError) -> dict[str, Any]:
         "lifted_by_top_up",
         "request_id",
     )
-    return {key: getattr(failure, key, None) for key in keys}
+    found: dict[str, Any] = {key: getattr(failure, key, None) for key in keys}
+    found["items_done"] = len(getattr(failure, "items", []))
+    return found
 
 
 def many(op: dict[str, Any], client: Client) -> dict[str, Any]:

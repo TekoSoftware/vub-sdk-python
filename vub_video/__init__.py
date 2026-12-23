@@ -1,4 +1,4 @@
-"""Клиент публичного API Video Unique Booster (категория «Видео»). Стандартная библиотека, Python 3.9+."""
+"""Клиент публичного API Video Unique Booster. Стандартная библиотека, Python 3.9+."""
 
 from vub_video.client import Client
 from vub_video.errors import (

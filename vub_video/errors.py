@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from vub_video.models import CancelItem
 
 #: Разобранный JSON ответа сервера.
 Json = Any
@@ -33,18 +36,20 @@ class VubError(Exception):
         self.field = field
         self.retry_after = retry_after
         self.task = task
+        #: Отмена пачкой, оборванная ошибкой: результаты уже сделанных отмен.
+        self.items: list[CancelItem] = []
         #: Идентификатор запроса от сервера: его называют поддержке вместе с номером задания.
         self.request_id = request_id
 
 
 class InvalidKeyError(VubError):
-    """Ключ не указан или сервер его не принял. Действие: проверить ключ в кабинете."""
+    """API-ключ не указан или сервер его не принял. Действие: проверить API-ключ в кабинете."""
 
     kind = "invalid_key"
 
 
 class AccessDeniedError(VubError):
-    """У ключа нет права на метод или доступ к API закрыт."""
+    """У API-ключа нет права на метод или доступ к API закрыт."""
 
     kind = "access_denied"
 
@@ -79,7 +84,7 @@ class InsufficientCreditsError(VubError):
 
 
 class DailyLimitError(InsufficientCreditsError):
-    """Суточный предел ключа исчерпан (`remaining` - остаток). Пополнение не помогает: нужен другой ключ."""
+    """Суточный предел API-ключа исчерпан (`remaining` - остаток). Пополнение не помогает: нужен другой API-ключ."""
 
     kind = "key_daily_limit"
 

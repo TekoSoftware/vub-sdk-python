@@ -6,12 +6,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, cast
+from typing import TYPE_CHECKING, Any, Callable, TypeVar, cast
 
 from vub_video import errors
 from vub_video.models import (
@@ -25,10 +26,12 @@ from vub_video.models import (
     Task,
     Upload,
 )
-from vub_video.transport import Json, Transport
+from vub_video.transport import Json, Transport, check_source
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping
+    from collections.abc import Generator, Iterable, Iterator, Mapping
+
+    Step = TypeVar("Step")
 
     PathLike = str | os.PathLike[str]
     OnProgress = Callable[[Progress], None]
@@ -39,12 +42,14 @@ BATCH = 100
 FINAL = ("failed", "cancelled", "expired")
 #: Сервер отвечает на опрос одного задания не чаще раза в 2 секунды: пауза между запросами хода не меньше.
 MIN_POLL_SECONDS = 2.0
+#: Пауза после отказа по пределу, если сервер не назвал срок.
+LIMIT_PAUSE = 60.0
 
 
 class Client:
-    """Клиент одного ключа и одного проекта. Клиентов с разными ключами в одном скрипте может быть сколько угодно.
+    """Клиент одного API-ключа и одного проекта. Клиентов с разными API-ключами в одном скрипте может быть много.
 
-    - `key`: ключ `vub_...`. Не указан - берётся переменная окружения `VUB_KEY`; нет и её - `InvalidKeyError`.
+    - `key`: API-ключ `vub_...`. Не указан - берётся переменная окружения `VUB_KEY`; нет и её - `InvalidKeyError`.
     - `project`: номер проекта (в веб-приложении: меню проекта, «Копировать номер проекта»).
     - `base_url`: адрес API; по умолчанию боевой (или переменная `VUB_API_URL`).
     - `poll_interval`: пауза между запросами хода в секундах; по умолчанию - срок, который называет сервер. Пауза не
@@ -71,7 +76,7 @@ class Client:
     ) -> None:
         resolved = key or os.environ.get("VUB_KEY", "")
         if not resolved:
-            msg = "no key: pass key=... or set VUB_KEY"
+            msg = "no API key: pass key=... or set VUB_KEY"
             raise errors.InvalidKeyError(msg, code="no_key")
         self.project = project
         self.poll_interval = poll_interval
@@ -80,13 +85,17 @@ class Client:
         root = (base_url or os.environ.get("VUB_API_URL") or DEFAULT_URL).rstrip("/")
         self._net = Transport(resolved, root, retry_delay, max_attempts, busy_attempts)
 
+    def close(self) -> None:
+        """Закрывает соединение этого потока с сервером; следующий запрос откроет новое."""
+        self._net.close()
+
     def __repr__(self) -> str:
         return f"Client(project={self.project}, base_url={self._net.root.geturl()!r})"
 
     # --- шаги ---------------------------------------------------------------------------------------------------
 
     def balance(self) -> Balance:
-        """Свободные кредиты и остаток суточного предела ключа (`remaining`; `None` - предела нет)."""
+        """Свободные кредиты и остаток суточного предела API-ключа (`remaining`; `None` - предела нет)."""
         _, data = self._net.call("GET", "/balance")
         return Balance(balance=data["balance"], remaining=data.get("remaining"))
 
@@ -105,17 +114,17 @@ class Client:
         """
         extra = files or {}
         sources = {"video": Path(file), **{name: Path(extra[name]) for name in sorted(extra)}}
+        # До первого запроса: нечитаемый файл не заводит задание и не выдаётся за обрыв связи.
         for name, source in sources.items():
-            if not source.is_file():
-                msg = f"file not found: {source}"
-                raise errors.FileRejectedError(msg, code="file_missing", field=name)
+            check_source(name, source)
         body: dict[str, Any] = {"project": self.project if project is None else project}
         if extra:
             body["files"] = sorted(extra)
         data = self._issue(body, on_progress)
         slots = {"video": data["upload"]["video"], **data["upload"]["files"]}
-        for name, source in sources.items():
-            self._net.put(slots[name], source)
+        with _of_task(data["task"]):
+            for name, source in sources.items():
+                self._net.put(slots[name], source)
         return Upload(task=data["task"], state=data["state"], expires_at=data.get("expires_at"))
 
     def _issue(self, body: dict[str, Any], on_progress: OnProgress | None) -> Json:
@@ -138,7 +147,8 @@ class Client:
 
     def quote(self, task: str) -> Quote:
         """Цена задания после загрузки, без списания."""
-        _, data = self._net.call("POST", "/quote", {"task": task})
+        with _of_task(task):
+            _, data = self._net.call("POST", "/quote", {"task": task})
         return Quote(
             price=data["price"], reserve=data["reserve"], balance=data["balance"], remaining=data.get("remaining"),
             enough=data["enough"], warnings=data.get("warnings") or [],
@@ -150,7 +160,8 @@ class Client:
         Ответ 202 - задание ждёт свободного потока в очереди (`waiting`): повторять подтверждение не нужно. Повтор
         после обрыва безопасен: тот же номер даёт прежний ответ без второго списания.
         """
-        _, data = self._net.call("POST", f"/tasks/{task}/confirm")
+        with _of_task(task):
+            _, data = self._net.call("POST", f"/tasks/{task}/confirm")
         return Confirmation(
             task=data["task"], state=data["state"], price=data["price"], balance=data["balance"],
             queue_position=data.get("queue_position"), warnings=data.get("warnings") or [],
@@ -168,14 +179,15 @@ class Client:
         return self.confirm(self.upload(file, files, project=project, on_progress=on_progress).task)
 
     def status(self, task: str) -> Task:
-        _, data = self._net.call("GET", f"/tasks/{task}")
+        with _of_task(task):
+            _, data = self._net.call("GET", f"/tasks/{task}")
         return Task.of(data)
 
     def wait(self, task: str, *, on_progress: OnProgress | None = None, timeout: float | None = None) -> Task:
         """Ждёт готовности. По умолчанию без предела по времени, в том числе в очереди (`waiting`).
 
-        `timeout` - свой срок в секундах: по его выходу `WaitTimeoutError`, задание продолжается. Обрыв связи не
-        ошибка: запросы хода повторяются, функция обратной связи получает состояние `reconnecting`.
+        `timeout` - свой срок в секундах: по его выходу `WaitTimeoutError`, задание продолжается. Обрыв связи и ответы
+        500-504 не ошибка: запросы хода повторяются, функция обратной связи получает состояние `reconnecting`.
         """
         deadline = None if timeout is None else time.monotonic() + timeout
         watch = _Watch(task, on_progress)
@@ -183,14 +195,20 @@ class Client:
         while True:
             try:
                 _, data = self._net.call("GET", f"/tasks/{task}", attempts=1)
-            except errors.ConnectionLostError:
+            except errors.RateLimitedError as refused:
+                self._pause_after_refused_poll(refused, deadline, task)
+                continue
+            except errors.VubError as failure:
+                # Сбой сервера не теряет оплаченное задание; остальные отказы - ошибкой с номером.
+                if not (isinstance(failure, errors.ConnectionLostError) or (failure.status or 0) >= 500):
+                    failure.task = task
+                    raise
                 lost += 1
                 watch.emit(watch.percent, "reconnecting", RECONNECTING, None)
-                self._sleep(self._net.backoff(min(lost, 6)), deadline, task)
-                continue
-            except errors.RateLimitedError as refused:
-                # Опрос чаще раза в 2 секунды: выполнять пожелание сервера (`retry_after`), а не падать.
-                self._sleep(max(refused.retry_after or 0.0, self.min_poll_interval), deadline, task)
+                pause = self._net.backoff(min(lost, 6))
+                if failure.status:
+                    pause = max(pause, self.min_poll_interval)
+                self._sleep(pause, deadline, task)
                 continue
             lost = 0
             current = Task.of(data)
@@ -202,6 +220,10 @@ class Client:
             hint = 15.0 if current.retry_after is None else float(current.retry_after)
             pause = self.poll_interval if self.poll_interval is not None else hint
             self._sleep(max(pause, self.min_poll_interval, 0.0), deadline, task)
+
+    def _pause_after_refused_poll(self, refused: errors.RateLimitedError, deadline: float | None, task: str) -> None:
+        """Опрос чаще раза в 2 секунды: выполнить пожелание сервера (`retry_after`), а не падать."""
+        self._sleep(max(refused.retry_after or 0.0, self.min_poll_interval), deadline, task)
 
     @staticmethod
     def _sleep(pause: float, deadline: float | None, task: str) -> None:
@@ -225,36 +247,48 @@ class Client:
 
     def download(self, task_or_url: str, path: PathLike) -> Path:
         """Скачивает созданное видео в `path` потоком. Принимает номер готового задания или ссылку из `Task.url`."""
-        link = task_or_url
-        if not task_or_url.startswith(("http://", "https://")):
-            current = self.status(task_or_url)
-            if current.state != "done" or not current.url:
-                msg = f"the video is not ready: {current.state}"
-                raise errors.VubError(msg, code="not_ready", task=task_or_url)
-            link = current.url
-        return self._net.download(link, Path(path))
+        if task_or_url.startswith(("http://", "https://")):
+            return self._net.download(task_or_url, Path(path))
+        while True:
+            try:
+                current = self.status(task_or_url)
+                break
+            except errors.RateLimitedError as refused:
+                # Сразу после `wait` этот запрос статуса идёт раньше, чем разрешает сервер.
+                self._pause_after_refused_poll(refused, None, task_or_url)
+        if current.state != "done" or not current.url:
+            msg = f"the video is not ready: {current.state}"
+            raise errors.VubError(msg, code="not_ready", task=task_or_url)
+        with _of_task(task_or_url):
+            return self._net.download(current.url, Path(path))
 
     def cancel(self, task: str) -> Cancelled:
         """Отмена одного задания; повтор даёт те же значения. `refunded` - возвращённые кредиты."""
-        _, data = self._net.call("POST", f"/tasks/{task}/cancel")
+        with _of_task(task):
+            _, data = self._net.call("POST", f"/tasks/{task}/cancel")
         return Cancelled(task=data["task"], state=data["state"], refunded=data["refunded"], balance=data["balance"])
 
     def cancel_many(self, tasks: Iterable[str]) -> tuple[list[CancelItem], float]:
         """Отмена пачкой: до 100 номеров за запрос, длинный список библиотека делит сама.
 
         Возвращает результаты по номерам и баланс после последней пачки. Отказ по номеру (`not_found`) - в
-        `CancelItem.error`, а не исключение.
+        `CancelItem.error`, а не исключение. Отказ запроса очередной пачки - исключение; результаты уже отменённых
+        заданий - в его поле `items`.
         """
         items: list[CancelItem] = []
         balance = 0.0
         batch: list[str] = []
-        for task in tasks:
-            batch.append(task)
-            if len(batch) == BATCH:
+        try:
+            for task in tasks:
+                batch.append(task)
+                if len(batch) == BATCH:
+                    balance = self._cancel_batch(batch, items)
+                    batch = []
+            if batch:
                 balance = self._cancel_batch(batch, items)
-                batch = []
-        if batch:
-            balance = self._cancel_batch(batch, items)
+        except errors.VubError as failure:
+            failure.items = items
+            raise
         return items, balance
 
     def _cancel_batch(self, batch: list[str], items: list[CancelItem]) -> float:
@@ -283,37 +317,110 @@ class Client:
 
         Одновременно идёт не больше `concurrency` заданий (по умолчанию 100 - пул потоков аккаунта). Файлы берутся по
         одному, память от числа файлов не растёт: в памяти только идущие задания. Итоги отдаются по мере готовности.
-        Ошибка файла - в `Outcome.error`. Чтобы остановиться, достаточно выйти из цикла: идущие задания дождутся
-        конца, новые не берутся.
+        Ошибка файла - в `Outcome.error`, номер задания - в `Outcome.error.task`. Чтобы остановиться, достаточно выйти
+        из цикла: идущие задания дождутся конца, новые не берутся.
+
+        Отказ по пределу (`rate_limited`, `too_many_uploads`) - не ошибка файла:
+        библиотека ждёт срок сервера и повторяет тот же шаг, новые файлы на это время не берёт. Функция
+        обратной связи получает состояние `rate_limited`. Выход из цикла прерывает это ожидание.
         """
+        gate = _Gate()
 
         def one(item: PathLike | tuple[PathLike, Mapping[str, PathLike]]) -> Outcome:
             path, extra = item if isinstance(item, tuple) else (item, None)
             try:
-                return Outcome(
-                    str(path), task=self.create_and_wait(path, extra, on_progress=on_progress, timeout=timeout)
-                )
+                upload = self._through(gate, lambda: self.upload(path, extra, on_progress=on_progress), on_progress)
+                self._through(gate, lambda: self.confirm(upload.task), on_progress, upload.task)
+                return Outcome(str(path), task=self.wait(upload.task, on_progress=on_progress, timeout=timeout))
             except errors.VubError as failure:
                 return Outcome(str(path), error=failure)
 
         source = iter(files)
         limit = max(1, concurrency)
+        ended = False
         with ThreadPoolExecutor(max_workers=limit) as pool:
             pending: set[Future[Outcome]] = set()
-            while True:
-                while len(pending) < limit:
-                    item = next(source, _END)
-                    if item is _END:
-                        break
-                    pending.add(pool.submit(one, item))
-                if not pending:
-                    return
-                finished, pending = wait(pending, return_when=FIRST_COMPLETED)
-                for future in finished:
-                    yield future.result()
+            try:
+                while True:
+                    while not ended and len(pending) < limit and not gate.left():
+                        item = next(source, _END)
+                        if item is _END:
+                            ended = True
+                            break
+                        pending.add(pool.submit(one, item))
+                    if not pending:
+                        if ended:
+                            return
+                        gate.wait()
+                        continue
+                    # Срок паузы вышел - снова берутся файлы, не дожидаясь конца идущих.
+                    until_open = None if ended else gate.left() or None
+                    finished, pending = wait(pending, timeout=until_open, return_when=FIRST_COMPLETED)
+                    for future in finished:
+                        yield future.result()
+            finally:
+                gate.stop()
+
+    def _through(
+        self,
+        gate: _Gate,
+        step: Callable[[], Step],
+        on_progress: OnProgress | None,
+        task: str = "",
+    ) -> Step:
+        """Шаг череды через общую паузу: отказ по пределу ждёт срок сервера и повторяет тот же шаг."""
+        refusal: errors.RateLimitedError | None = None
+        while True:
+            if not gate.wait():
+                msg = "the run was stopped during the pause of the limit"
+                raise refusal or errors.RateLimitedError(msg, code="rate_limited", task=task or None)
+            try:
+                return step()
+            except errors.RateLimitedError as refused:
+                refusal = refused
+                gate.hold(max(refused.retry_after or LIMIT_PAUSE, self._net.retry_delay))
+                if on_progress is not None:
+                    on_progress(Progress(0, "rate_limited", refused.message, None, task))
 
 
 _END: Json = object()
+
+
+@contextlib.contextmanager
+def _of_task(task: str) -> Generator[None, None, None]:
+    """Любая ошибка после выдачи номера задания несёт этот номер."""
+    try:
+        yield
+    except errors.VubError as failure:
+        failure.task = failure.task or task
+        raise
+
+
+class _Gate:
+    """Общая пауза череды после отказа по пределу: пока срок сервера не вышел, новые файлы не берутся и шаги ждут."""
+
+    def __init__(self) -> None:
+        self._until = 0.0
+        self._lock = threading.Lock()
+        self._stopped = threading.Event()
+
+    def hold(self, seconds: float) -> None:
+        with self._lock:
+            self._until = max(self._until, time.monotonic() + seconds)
+
+    def left(self) -> float:
+        """Сколько секунд паузы осталось; 0 - паузы нет."""
+        return max(self._until - time.monotonic(), 0.0)
+
+    def wait(self) -> bool:
+        """Ждёт конца паузы. `False` - ожидание прервано остановкой череды."""
+        while left := self.left():
+            if self._stopped.wait(left):
+                return False
+        return True
+
+    def stop(self) -> None:
+        self._stopped.set()
 
 
 class _Watch:

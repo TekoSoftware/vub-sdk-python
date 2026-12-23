@@ -7,31 +7,29 @@
 #en PROJECT - a number: the project number. Replace 0 with your number.
 #ru FROM_REQUEST - список названий: настройки, файл которых идёт вместе с запросом. Пустой список - таких настроек нет.
 #en FROM_REQUEST - a list of names: the settings whose file goes with the request. An empty list means there are none.
-#ru Ключ - строка вида vub_...: пример берёт её из переменной окружения VUB_KEY. В код ключ не вписывается.
-#en The key - a string like vub_...: the example reads it from the VUB_KEY environment variable.
-#en Do not type the key in the code.
+#ru API_KEY - строка: ваш API-ключ вида vub_.... Замените vub_... своим API-ключом.
+#en API_KEY - a string: your API key like vub_.... Replace vub_... with your API key.
+#ru API_URL - адрес сервера API.
+#en API_URL - the address of the API server.
 PROJECT = 0
+API_KEY = "vub_..."
+API_URL = "https://cloud.videouniquebooster.com"
 #ru Список настроек с файлом из запроса: пустой список - файлов из запроса нет.
 #en The settings with a file from the request: an empty list means no files from the request.
 FROM_REQUEST: list[str] = []
 #
-#ru Как задать ключ в окне, где запускается пример (ключ действует, пока окно открыто):
-#en How to set the key in the window where the example runs (the key lasts while the window is open):
-#ru   Windows PowerShell:         $env:VUB_KEY = "vub_..."
-#en   Windows PowerShell:           $env:VUB_KEY = "vub_..."
-#ru   Windows, командная строка:  set VUB_KEY=vub_...
-#en   Windows, command prompt:      set VUB_KEY=vub_...
-#ru   macOS и Linux (bash, zsh):  export VUB_KEY=vub_...
-#en   macOS and Linux (bash, zsh):  export VUB_KEY=vub_...
-#
-#ru Нужно: Python 3.9 или новее, ключ в переменной окружения VUB_KEY.
-#en Needs: Python 3.9 or newer, the key in the VUB_KEY environment variable.
-#ru Ключ хранится только на сервере, не в коде страницы и не у посетителей.
-#en The key stays on the server only: not in page code, not with visitors.
+#ru Нужно: Python 3.9 или новее.
+#en Needs: Python 3.9 or newer.
+#ru API-ключ хранится только на сервере, не в коде страницы и не у посетителей.
+#en The API key stays on the server only: not in page code, not with visitors.
 #ru Создание занимает минуты: make_video вызывается из фоновой задачи.
 #en Creation takes minutes: call make_video from a background job.
-#ru Номер задания хранится рядом с номером заказа (файл vub-orders.json; на сайте - ваша база данных).
-#en The task number is kept next to the order number (the file vub-orders.json; on a site - your database).
+#ru Номер задания хранится рядом с номером заказа (папка vub-orders, файл на каждый заказ; на сайте - ваша база данных).
+#en The task number is kept by the order number (the folder vub-orders, a file per order; on a site - your database).
+#ru Разные заказы можно запускать одновременно. Один номер заказа не запускайте в двух процессах сразу:
+#ru оба передадут файл, и кредиты спишутся дважды.
+#en Different orders can run at the same time. Do not run one order number in two processes at once:
+#en both would send the file and the credits would be charged twice.
 #ru Повтор с тем же номером заказа не передаёт файл и не списывает кредиты второй раз.
 #en A repeat with the same order number does not send the file and does not charge a second time.
 #
@@ -46,20 +44,22 @@ FROM_REQUEST: list[str] = []
 #ru В своём коде: url = make_video("clip.mp4", "order-1001", files)
 #en In your code: url = make_video("clip.mp4", "order-1001", files)
 
+import hashlib
 import http.client
 import json
 import os
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Optional
 
-API = os.environ.get("VUB_API_URL", "https://cloud.videouniquebooster.com") + "/api/v1/video"
-#ru Файл с номерами заданий по номерам заказов. На сайте это таблица вашей базы данных.
-#en The file with task numbers by order numbers. On a site this is a table of your database.
-ORDERS = Path(os.environ.get("VUB_ORDERS", "vub-orders.json"))
+API = API_URL + "/api/v1"
+#ru Папка с номерами заданий: по файлу на заказ. На сайте это таблица вашей базы данных.
+#en The folder with task numbers: a file per order. On a site this is a table of your database.
+ORDERS = Path("vub-orders")
 #ru Проверка до первого запроса: расширения, которые принимает сервис. Сервер расширение не получает.
 #en A check before the first request: the extensions the service takes. The server does not receive the extension.
 EXTENSIONS = {
@@ -70,6 +70,9 @@ EXTENSIONS = {
 #en Refusals after which the same request is sent again after the server term.
 WAIT = ("busy", "confirm_in_progress", "rate_limited", "too_many_uploads", "storage_unavailable")
 AGAIN = "run again with the same order number: no second charge"
+#ru Отказы, после которых номер задания остаётся записанным: файл уже у сервиса, повтор заказа не спишет дважды.
+#en Refusals after which the task number stays saved: the service already has the file, a repeat never charges twice.
+KEEP = ("connection_lost", "internal_error", "http_5", *WAIT)
 
 
 #ru Обрыв связи: запрос повторяется около двух минут. Повтор безопасен: подтверждение по номеру задания
@@ -80,7 +83,7 @@ def api(method: str, path: str, body: Optional[dict[str, Any]] = None) -> dict[s
     request = urllib.request.Request(
         API + path,
         data=None if body is None else json.dumps(body).encode(),
-        headers={"Authorization": "Bearer " + os.environ["VUB_KEY"], "Content-Type": "application/json"},
+        headers={"Authorization": "Bearer " + API_KEY, "Content-Type": "application/json"},
         method=method,
     )
     attempt = 0
@@ -100,7 +103,10 @@ def api(method: str, path: str, body: Optional[dict[str, Any]] = None) -> dict[s
             continue
         error: dict[str, Any] = reply.get("error") or {}
         code, pause = str(error.get("code", f"http_{status}")), int(pause or 15)
-        if code not in WAIT or pause > 60 or attempt >= 30:
+        #ru Чтение состояния повторяется и при сбое сервера (500-504): оно ничего не меняет.
+        #en Reading the state is repeated on a server failure (500-504) too: it changes nothing.
+        again = code in WAIT or (method == "GET" and status >= 500)
+        if not again or pause > 60 or attempt >= 30:
             raise RuntimeError(f"{code}: {error.get('message', '')}")
         time.sleep(pause)
 
@@ -127,16 +133,29 @@ def put(slot: dict[str, Any], path: str) -> None:
         time.sleep(attempt * 3)
 
 
-def orders(change: Optional[tuple[str, Optional[dict[str, Any]]]] = None) -> dict[str, Any]:
-    found: dict[str, Any] = json.loads(ORDERS.read_text(encoding="utf-8")) if ORDERS.exists() else {}
-    if change:
-        order, entry = change
-        if entry is None:
-            found.pop(order, None)
-        else:
-            found[order] = entry
-        ORDERS.write_text(json.dumps(found), encoding="utf-8")
-    return found
+#ru Один файл на заказ: процессы с разными заказами не переписывают записи друг друга.
+#en A file per order: processes with different orders never rewrite each other's records.
+def order_path(order: str) -> Path:
+    return ORDERS / (hashlib.sha256(order.encode()).hexdigest() + ".json")
+
+
+def saved_order(order: str) -> dict[str, Any]:
+    path = order_path(order)
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+
+#ru Запись через временный файл и переименование: оборванный запуск не оставляет половину файла. None - удалить.
+#en Writing through a temporary file and a rename: a broken run leaves no half of a file. None removes the order.
+def orders(change: tuple[str, Optional[dict[str, Any]]]) -> None:
+    order, entry = change
+    path = order_path(order)
+    if entry is None:
+        path.unlink(missing_ok=True)
+        return
+    ORDERS.mkdir(parents=True, exist_ok=True)
+    part = path.with_suffix(f".{os.getpid()}-{threading.get_ident()}.tmp")
+    part.write_text(json.dumps(entry), encoding="utf-8")
+    part.replace(path)
 
 
 def wait_for(order_id: str, task: str) -> str:
@@ -167,21 +186,29 @@ def send_files(order_id: str, sources: dict[str, Optional[str]]) -> str:
     return task
 
 
+#ru Проверка до первого запроса: файл есть, читается и имеет расширение из принимаемых.
+#en A check before the first request: the file exists, can be read and has an accepted extension.
+def check(role: str, path: Optional[str]) -> None:
+    if not path or not Path(path).is_file():
+        raise RuntimeError(f"file_missing: {role}")
+    if not os.access(path, os.R_OK):
+        raise RuntimeError(f"file_unreadable: {role}")
+    if Path(path).suffix[1:].lower() not in EXTENSIONS:
+        raise RuntimeError(f"unsupported_file: {path}")
+
+
 def make_video(video_path: str, order_id: str, files: Optional[dict[str, str]] = None) -> str:
-    if not os.environ.get("VUB_KEY"):
-        raise RuntimeError("no_key: VUB_KEY is not set")
+    if API_KEY in ("", "vub_..."):
+        raise RuntimeError("no_key: set API_KEY at the top of the file")
     if not order_id:
         raise RuntimeError("no_order: the order number is empty")
     sources = {"video": video_path, **{setting: (files or {}).get(setting) for setting in FROM_REQUEST}}
     for role, path in sources.items():
-        if not path or not Path(path).is_file():
-            raise RuntimeError(f"file_missing: {role}")
-        if Path(path).suffix[1:].lower() not in EXTENSIONS:
-            raise RuntimeError(f"unsupported_file: {path}")
+        check(role, path)
 
     #ru Повтор того же заказа: номер задания уже записан, файл второй раз не передаётся.
     #en A repeat of the same order: the task number is already saved, the file is not sent again.
-    saved: dict[str, Any] = orders().get(order_id) or {}
+    saved = saved_order(order_id)
     task = str(saved.get("task", ""))
     state = api("GET", f"/tasks/{task}")["state"] if task else ""
     if state in ("done", "queued", "waiting", "processing"):
@@ -196,7 +223,7 @@ def make_video(video_path: str, order_id: str, files: Optional[dict[str, str]] =
     try:
         api("POST", f"/tasks/{task}/confirm")
     except RuntimeError as refusal:
-        if not str(refusal).startswith("connection_lost"):
+        if not str(refusal).startswith(KEEP):
             orders((order_id, None))
         raise
     #ru 3. Проверять, пока видео не готово

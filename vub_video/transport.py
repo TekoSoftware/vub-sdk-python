@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import threading
 import time
 import urllib.parse
 from typing import TYPE_CHECKING, Any, cast
@@ -17,16 +18,42 @@ from vub_video import errors
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from typing import BinaryIO
 
 #: Разобранный JSON ответа сервера.
 Json = Any
 
-API = "/api/v1/video"
+API = "/api/v1"
 CHUNK = 1024 * 1024
 #: Сколько раз подряд повторяется «подтверждение ещё идёт» (409), прежде чем сдаться.
 CONFIRM_REPEATS = 60
 #: Самая долгая пауза между повторами по слову сервера («занят»), секунд.
 MAX_SERVER_PAUSE = 60.0
+
+
+def unreadable(source: Path, failure: OSError, field: str | None = None) -> errors.FileRejectedError:
+    """Ошибка чтения своего файла - не обрыв связи: повтор её не исправит."""
+    msg = f"the file cannot be read: {source}: {failure.strerror or failure}"
+    return errors.FileRejectedError(msg, code="file_unreadable", field=field)
+
+
+def check_source(name: str, source: Path) -> None:
+    """Файл есть и читается."""
+    try:
+        if not source.is_file():
+            msg = f"file not found: {source}"
+            raise errors.FileRejectedError(msg, code="file_missing", field=name)
+        with source.open("rb") as stream:
+            stream.read(1)
+    except OSError as failure:
+        raise unreadable(source, failure, name) from failure
+
+
+def _chunk(stream: BinaryIO, source: Path) -> bytes:
+    try:
+        return stream.read(CHUNK)
+    except OSError as failure:
+        raise unreadable(source, failure) from failure
 
 
 def _stamp(data: Json, ident: str | None) -> None:
@@ -45,6 +72,8 @@ class Transport:
         self.retry_delay = retry_delay
         self.max_attempts = max_attempts
         self.busy_attempts = busy_attempts
+        #: Соединение с сервером API одно на поток: опрос повторно использует его, а не открывает новое.
+        self._local = threading.local()
 
     def backoff(self, attempt: int) -> float:
         """Пауза после n-го обрыва: 1, 2, 4... секунд, не больше 32 (умноженных на `retry_delay`)."""
@@ -56,21 +85,54 @@ class Transport:
             return http.client.HTTPSConnection(url.netloc, timeout=timeout)
         return http.client.HTTPConnection(url.netloc, timeout=timeout)
 
+    def _reused(self) -> http.client.HTTPConnection | None:
+        """Соединение этого потока с сервером API или `None`, если его ещё нет."""
+        conn: http.client.HTTPConnection | None = getattr(self._local, "conn", None)
+        return conn
+
+    def _drop(self) -> None:
+        conn = self._reused()
+        self._local.conn = None
+        if conn is not None:
+            conn.close()
+
+    def close(self) -> None:
+        """Закрывает соединение этого потока; следующий запрос откроет новое."""
+        self._drop()
+
+    def _send(
+        self, method: str, path: str, payload: bytes | None, headers: dict[str, str]
+    ) -> tuple[http.client.HTTPResponse, bytes]:
+        """Один обмен по соединению потока. Соединение, которое сервер закрыл между запросами, открывается заново один
+        раз сразу, без паузы обрыва; обрыв нового соединения - ошибка, как раньше."""
+        for fresh in (self._reused() is None, True):
+            conn = self._reused()
+            if conn is None:
+                conn = self.connection(self.root, 90)
+                self._local.conn = conn
+            try:
+                conn.request(method, API + path, body=payload, headers=headers)
+                reply = conn.getresponse()
+                raw = reply.read()
+            except (OSError, http.client.HTTPException) as failure:
+                self._drop()
+                if fresh or isinstance(failure, TimeoutError):
+                    raise
+                continue
+            if reply.will_close:
+                self._drop()
+            return reply, raw
+        raise AssertionError  # pragma: no cover - цикл выше заканчивается ответом или ошибкой
+
     def once(self, method: str, path: str, body: dict[str, Any] | None) -> tuple[int, float | None, Any]:
         """Один запрос без повторов: статус, `Retry-After`, разобранное тело (или `None`)."""
         payload = None if body is None else json.dumps(body).encode()
         headers = {"Authorization": f"Bearer {self.key}", "User-Agent": "vub-video-python/0.1"}
         if payload is not None:
             headers["Content-Type"] = "application/json"
-        conn = self.connection(self.root, 90)
-        try:
-            conn.request(method, API + path, body=payload, headers=headers)
-            reply = conn.getresponse()
-            raw = reply.read()
-            pause = reply.getheader("Retry-After")
-            ident = reply.getheader("X-Request-Id")
-        finally:
-            conn.close()
+        reply, raw = self._send(method, path, payload, headers)
+        pause = reply.getheader("Retry-After")
+        ident = reply.getheader("X-Request-Id")
         try:
             data: Json = json.loads(raw) if raw else None
         except ValueError:
@@ -90,9 +152,11 @@ class Transport:
         self, method: str, path: str, body: dict[str, Any] | None = None, *, attempts: int | None = None
     ) -> tuple[int, Any]:
         """Запрос API с повторами: обрыв связи и 502/504 повторяются `attempts` раз (по умолчанию `max_attempts`),
-        «сервер занят» - `busy_attempts` раз по сроку сервера, «подтверждение ещё идёт» - по сроку сервера."""
+        как и ответ 500 на `GET`; «сервер занят» - `busy_attempts` раз по сроку сервера, «подтверждение ещё идёт» - по
+        сроку сервера."""
         limit = self.max_attempts if attempts is None else attempts
         lost = 0
+        broken = 0
         waited = 0
         while True:
             try:
@@ -109,6 +173,11 @@ class Transport:
                 continue
             if status < 400:
                 return status, cast("Json", data)
+            if status == 500 and method == "GET" and broken + 1 < limit:
+                broken += 1
+                # Пауза с двух `retry_delay`: задание сервер отвечает не чаще раза в 2 секунды.
+                time.sleep(self.backoff(broken + 1))
+                continue
             error = self.refusal(status, pause, data)
             delay = self.server_pause(error, waited)
             if delay is None:
@@ -147,22 +216,27 @@ class Transport:
         self, url: urllib.parse.SplitResult, target: str, headers: dict[str, str], source: Path
     ) -> Exception | None:
         """Одна попытка передачи; возвращает причину обрыва (повторить) или `None`; окончательный отказ - ошибкой."""
-        conn = self.connection(url, 120)
         try:
-            conn.putrequest("PUT", target)
-            for name, value in headers.items():
-                conn.putheader(name, value)
-            conn.putheader("Content-Length", str(source.stat().st_size))
-            conn.endheaders()
-            with source.open("rb") as stream:
-                for chunk in iter(lambda: stream.read(CHUNK), b""):
+            size = source.stat().st_size
+            stream = source.open("rb")
+        except OSError as failure:
+            raise unreadable(source, failure) from failure
+        with stream:
+            conn = self.connection(url, 120)
+            try:
+                conn.putrequest("PUT", target)
+                for name, value in headers.items():
+                    conn.putheader(name, value)
+                conn.putheader("Content-Length", str(size))
+                conn.endheaders()
+                for chunk in iter(lambda: _chunk(stream, source), b""):
                     conn.send(chunk)
-            reply = conn.getresponse()
-            reply.read()
-        except (OSError, http.client.HTTPException) as failure:
-            return failure
-        finally:
-            conn.close()
+                reply = conn.getresponse()
+                reply.read()
+            except (OSError, http.client.HTTPException) as failure:
+                return failure
+            finally:
+                conn.close()
         if reply.status < 300:
             return None
         if reply.status < 500 and reply.status not in (408, 429):
@@ -196,6 +270,8 @@ class Transport:
         try:
             conn.request("GET", url.path + (f"?{url.query}" if url.query else ""))
             reply = conn.getresponse()
+            if reply.status >= 500:
+                return ConnectionError(f"HTTP {reply.status}")
             if reply.status >= 400:
                 raise errors.VubError(
                     f"download refused: HTTP {reply.status}", code=f"download_{reply.status}", status=reply.status
