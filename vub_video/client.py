@@ -22,6 +22,7 @@ from vub_video.models import (
     Confirmation,
     Outcome,
     Progress,
+    Project,
     Quote,
     Task,
     Upload,
@@ -93,6 +94,11 @@ class Client:
         return f"Client(project={self.project}, base_url={self._net.root.geturl()!r})"
 
     # --- шаги ---------------------------------------------------------------------------------------------------
+
+    def projects(self) -> list[Project]:
+        """Проекты аккаунта (не более 100): номер и название каждого."""
+        _, data = self._net.call("GET", "/projects")
+        return [Project(number=item["number"], name=item["name"]) for item in data["projects"]]
 
     def balance(self) -> Balance:
         """Свободные кредиты и остаток суточного предела API-ключа (`remaining`; `None` - предела нет)."""

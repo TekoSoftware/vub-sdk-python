@@ -24,6 +24,7 @@ from vub_video.models import (
     Confirmation,
     Outcome,
     Progress,
+    Project,
     Quote,
     Task,
     Upload,
@@ -33,6 +34,6 @@ __version__ = "0.1.0"
 __all__ = [
     "AccessDeniedError", "Balance", "BusyError", "CancelItem", "CancelTimeoutError", "Cancelled", "Client",
     "Confirmation", "ConnectionLostError", "CreditTimeoutError", "DailyLimitError", "FileRejectedError",
-    "InsufficientCreditsError", "InvalidKeyError", "Outcome", "Progress", "Quote", "RateLimitedError", "Task",
-    "TaskFailedError", "TooManyCancelsError", "Upload", "VubError", "WaitTimeoutError",
+    "InsufficientCreditsError", "InvalidKeyError", "Outcome", "Progress", "Project", "Quote", "RateLimitedError",
+    "Task", "TaskFailedError", "TooManyCancelsError", "Upload", "VubError", "WaitTimeoutError",
 ]  # fmt: skip

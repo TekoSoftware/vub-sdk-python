@@ -81,6 +81,14 @@ class Task:
 
 
 @dataclass(frozen=True)
+class Project:
+    """Проект аккаунта: `number` передаётся в параметре `project`, `name` - название проекта."""
+
+    number: int
+    name: str
+
+
+@dataclass(frozen=True)
 class Balance:
     balance: float
     remaining: float | None

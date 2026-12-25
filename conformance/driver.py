@@ -123,6 +123,8 @@ def run(op: dict[str, Any]) -> Json:  # noqa: C901 - по одной ветке 
     if kind == "cancel_many":
         items, balance = client.cancel_many(op["tasks"])
         return {"items": [plain(item) for item in items], "balance": balance}
+    if kind == "projects":
+        return {"projects": [plain(item) for item in client.projects()]}
     if kind == "balance":
         return plain(client.balance())
     if kind == "create_many":
